@@ -359,11 +359,13 @@ class App:
             return [sys.executable, "--mode", mode]
         return [sys.executable, os.path.abspath(__file__), "--mode", mode]
 
-    def _spawn(self, cmd, header):
+    def _spawn(self, cmd, header, extra_env=None):
         env = dict(os.environ)
         env["MG4_BASE"] = BASE
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        if extra_env:
+            env.update(extra_env)
         flags = 0
         if os.name == "nt":
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -423,9 +425,43 @@ class App:
             return
         if not is_admin():
             self.log("当前非管理员，写入 hosts / 防火墙会失败。", "warn")
+
+        try:
+            tmp = self._prepare_ps1(ps)
+        except Exception as e:
+            self.log("准备脚本失败：%s" % e, "err")
+            return
+
+        flags = " ".join(args)
+        ps_cmd = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                  "& $env:MG4_PS1_TMP %s; exit 0") % flags
         cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-               "-File", ps] + args
-        self.task_proc = self._spawn(cmd, "执行 setup.ps1 %s" % " ".join(args))
+               "-Command", ps_cmd]
+        self.task_proc = self._spawn(cmd, "执行 setup.ps1 %s" % flags,
+                                     {"MG4_PS1_TMP": tmp})
+
+    def _prepare_ps1(self, ps_path):
+        """给 setup.ps1 打两个运行时补丁，避开 PowerShell 5.1 的两个坑：
+
+        1) 编码：原文件是 UTF-8 无 BOM，5.1 会按 GBK 读 → 中文乱码 + 解析报错
+           （MissingArrayIndexExpression）。这里转成 UTF-8 with BOM 的临时文件。
+        2) 类型：`$fixed.AddRange($block)` 中 $block 是 Object[]，
+           List[string].AddRange 无法隐式转换 → 改成逐个 Add。
+        """
+        import tempfile
+        with open(ps_path, "r", encoding="utf-8") as f:
+            text = f.read()
+
+        patched = text.replace(
+            "$fixed.AddRange($block)",
+            "foreach ($b in $block) { $fixed.Add([string]$b) }")
+        if patched == text:
+            self.log("[提示] 未找到 AddRange 那一行，脚本可能已更新，按原样执行。", "warn")
+
+        tmp = os.path.join(tempfile.gettempdir(), "mg4_setup_%d.ps1" % os.getpid())
+        with open(tmp, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write(patched)
+        return tmp
 
     # ---------- 规则 ----------
     def refresh_rules(self):
@@ -635,4 +671,3 @@ class ApkDialog:
 
 if __name__ == "__main__":
     App().run()
-#（注：内容由AI生成）
