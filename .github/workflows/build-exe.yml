@@ -16,6 +16,10 @@ jobs:
     name: Package EXE (Windows)
     runs-on: windows-latest
     timeout-minutes: 15
+    env:
+      # 强制 UTF-8 输出，否则 Windows runner 的 GBK 代码页会把中文 print 打成 UnicodeEncodeError
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
 
     steps:
       - name: Checkout source
@@ -65,4 +69,3 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: MG4-Injector-Console-windows.zip
-#（注：内容由AI生成）
