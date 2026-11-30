@@ -25,6 +25,109 @@ def app_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _patch_upstream_dns(pm):
+    """替换 proxy_server.dns_resolve：先系统解析器，再多个公共 DNS 兜底。
+
+    原因：proxy_server 把回源 DNS 写死成 223.5.5.5，很多网络（校园网、运营商
+    专线、开了 13 端口的家宽）把 UDP 53 出站封了，于是所有回源请求都
+    `DNS resolve failed ... timed out`，车机商店直接「网络异常」。
+    这里改成：系统解析器（走本机网络实际可用的 DNS）优先 → 再依次试公共 DNS。
+    """
+    import socket
+
+    orig = pm.dns_resolve
+    hijack_hints = ("192.168.137.", "127.0.0.1", "0.0.0.0", "169.254.")
+    candidates = ("223.5.5.5", "119.29.29.29", "114.114.114.114", "180.76.76.76")
+
+    def patched(hostname, timeout=5.0):
+        last = None
+        # 1) 系统解析器：Windows 会用它实际可用的 DNS，最稳
+        if os.environ.get("MG4_DNS_SYSTEM", "1") != "0":
+            try:
+                for item in socket.getaddrinfo(hostname, 443,
+                                               socket.AF_INET,
+                                               socket.SOCK_STREAM):
+                    ip = item[4][0]
+                    # 跳过 hosts 劫持出来的网关地址，避免自己解析到自己
+                    if not ip.startswith(hijack_hints):
+                        pm.log("回源 DNS: 系统解析器 -> %s = %s" % (hostname, ip))
+                        return ip
+            except Exception as e:
+                last = e
+        # 2) 公共 DNS 逐个兜底
+        for srv in candidates:
+            try:
+                pm.UPSTREAM_DNS = srv
+                ip = orig(hostname, timeout)
+                pm.log("回源 DNS: %s -> %s = %s" % (srv, hostname, ip))
+                return ip
+            except Exception as e:
+                last = e
+        raise OSError("DNS resolve failed for %s: %s" % (hostname, last))
+
+    pm.dns_resolve = patched
+    pm.log("回源 DNS: 已启用多路回退（系统解析器 + 4 个公共 DNS）", "INFO")
+
+
+def _patch_debug_dump(pm):
+    """把代理解析到的每个 JSON 响应体落盘到 debug/，用于查真实字段路径。
+
+    排查「patch 未命中」时用：跑一次商店详情页，就能看到服务端返回的
+    完整结构（appName / appActualSize 到底在哪一层、还带了哪些 md5/size 校验字段）。
+    """
+    if os.environ.get("MG4_DEBUG_JSON", "1") == "0":
+        return
+    dump_dir = os.path.join(app_dir(), "debug")
+    try:
+        os.makedirs(dump_dir, exist_ok=True)
+    except OSError:
+        return
+
+    real = pm.json
+    state = {"n": 0}
+    lock = threading.Lock()
+
+    def walk(o, prefix=""):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                yield from walk(v, "%s.%s" % (prefix, k) if prefix else str(k))
+        elif isinstance(o, list):
+            for i, v in enumerate(o):
+                yield from walk(v, "%s[%d]" % (prefix, i))
+        else:
+            yield prefix, o
+
+    class _JsonProxy(object):
+        def loads(self, s, *a, **k):
+            obj = real.loads(s, *a, **k)
+            try:
+                if len(s) > 3000000:
+                    return obj
+                with lock:
+                    state["n"] += 1
+                    n = state["n"]
+                    name = "resp_%03d.json" % n
+                    with open(os.path.join(dump_dir, name), "w", encoding="utf-8") as f:
+                        json.dump(obj, f, ensure_ascii=False, indent=2)
+                    with open(os.path.join(dump_dir, "paths.txt"), "a", encoding="utf-8") as f:
+                        f.write("# %s\n" % name)
+                        for p, v in walk(obj):
+                            t = str(v)
+                            if len(t) < 160:
+                                f.write("%s = %r\n" % (p, v))
+                        f.write("\n")
+                    pm.log("调试: 已落盘 debug/%s" % name)
+            except Exception:
+                pass
+            return obj
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    pm.json = _JsonProxy()
+    pm.log("调试: JSON 抓取已开启 -> %s" % dump_dir, "INFO")
+
+
 def _headless(mode):
     base = app_dir()
     os.environ["MG4_BASE"] = base          # 让 proxy_server / selftest 用真实目录
@@ -42,6 +145,8 @@ def _headless(mode):
     try:
         if mode == "proxy":
             import proxy_server
+            _patch_upstream_dns(proxy_server)
+            _patch_debug_dump(proxy_server)
             proxy_server.main()
         elif mode == "selftest":
             import selftest
@@ -452,15 +557,28 @@ class App:
         with open(ps_path, "r", encoding="utf-8") as f:
             text = f.read()
 
-        patched = text.replace(
-            "$fixed.AddRange($block)",
-            "foreach ($b in $block) { $fixed.Add([string]$b) }")
-        if patched == text:
-            self.log("[提示] 未找到 AddRange 那一行，脚本可能已更新，按原样执行。", "warn")
+        patches = [
+            # 1) List[string].AddRange(Object[]) 类型转换失败
+            ("$fixed.AddRange($block)",
+             "foreach ($b in $block) { $fixed.Add([string]$b) }"),
+            # 2) 体检里直接调 openssl，机器没装 openssl 时在 Stop 模式下会中断
+            (r"$exp = & openssl x509 -in pki\chain.pem -noout -enddate 2>$null",
+             r"$exp = $null; if (Get-Command openssl -ErrorAction SilentlyContinue) "
+             r"{ $exp = & openssl x509 -in pki\chain.pem -noout -enddate }"),
+        ]
+        applied = 0
+        for old, new in patches:
+            if old in text:
+                text = text.replace(old, new, 1)
+                applied += 1
+        if applied == 0:
+            self.log("[提示] 未匹配到任何补丁点，脚本可能已更新，按原样执行。", "warn")
+        else:
+            self.log("[提示] setup.ps1 运行时补丁 %d 处已应用。" % applied, "dim")
 
         tmp = os.path.join(tempfile.gettempdir(), "mg4_setup_%d.ps1" % os.getpid())
         with open(tmp, "w", encoding="utf-8-sig", newline="\r\n") as f:
-            f.write(patched)
+            f.write(text)
         return tmp
 
     # ---------- 规则 ----------
